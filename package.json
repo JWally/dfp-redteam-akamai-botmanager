@@ -1,0 +1,8 @@
+{
+  "name": "dfp-redteam-akamai-botmanager",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Akamai Bot Manager live sensor_data plaintext recovery (US Bank online banking): JSON.stringify hook recovers full s### field catalog incl. unmasked WebGL/UA-CH headless tells; sealed sensor_data POST format (2026-12-01)",
+  "scripts": {},
+  "dependencies": { "playwright": "^1.64.0" }
+}
