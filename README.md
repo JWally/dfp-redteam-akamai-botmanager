@@ -29,10 +29,16 @@ The chokepoint is `JSON.stringify`. The sensor calls it right before sealing, so
 
 A **second pass corrected a load-bearing mistake** in the first: the 639 KB artifact (`main-9afa6cfe…js`) is the **merchant's** main bundle, *not* the Akamai sensor. The real sensor is a **104,238-byte** randomized-path script. That pass also established:
 
-- The sensor spawns a **6,643-byte `SharedWorker` blob** that runs a **61-extension `chrome-extension://<id>/<resource>` HEAD-probe sweep** in ten-wide batches and returns `avgLatency|mask0,mask1,mask2`.
+- The sensor spawns a **6,643-byte `SharedWorker`** that runs a **61-extension `chrome-extension://<id>/<resource>` HEAD-probe sweep** in ten-wide batches and returns `avgLatency|mask0,mask1,mask2`. In the POC the worker is re-hosted from a same-origin `/worker.js` path; the sensor's real deployment uses a `blob:` URL — same job, different loader.
 - The worker also reads `navigator.userAgentData.getHighEntropyValues([…])`, WebGL1/2 unmasked vendor/renderer via `OffscreenCanvas`, timezone, `oscpu`, `deviceMemory`, `hardwareConcurrency`, languages, platform, UA, appVersion.
 
-Behind the plaintext model the **sealed blob stays opaque** — server-keyed, not re-forged in either pass. The `_abck` verdict logic stays server-side.
+A **third, extra-deep static pass** widened the picture again. The `tap.js` instrumentation is a **full-spectrum capability probe**, not just a readtap: it hooks `navigator.gpu` → `GPU.prototype.requestAdapter`, `SpeechSynthesis.prototype.getVoices`, `MediaDevices.prototype.enumerateDevices` + `getUserMedia`, `HTMLMediaElement.prototype.canPlayType`, `OfflineAudioContext`/`webkitAudioContext` constructors, `RTCPeerConnection.createDataChannel`, `navigator.requestMIDIAccess`, `getGamepads`, `vibrate`, `sendBeacon`, `locks`, `credentials`, `clipboard`, `storage`, `permissions`, `connection`, `javaEnabled`, `pdfViewerEnabled`, `plugins`/`mimeTypes`. The live page only *exercised* 21 kinds — the latent surface is far wider. That pass also caught:
+
+- The `getHighEntropyValues` hint list is broader than the first pass implied: `["brands","mobile","architecture","bitness","model","platform","platformVersion","uaFullVersion","wow64", …]` — the `architecture`/`bitness`/`model`/`wow64` fields are exactly the ones that leak emulator/VM and ARM-vs-x86 mismatches.
+- The extension sweep has a **built-in control probe**: `CONTROL_URL = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/icon.png"` (never installed) baselines the miss-latency distribution, so the returned masks are thresholded against a known-miss control rather than a raw fetch-succeeds check.
+- The bundle embeds a **JS-in-JS interpreter** (`F.prototype.getYieldResultJsc`, `F.prototype.return`, `F.prototype.Eb`, `turn:` strings) — an anti-RE layer around the seal, which is why the sealed blob resists static recovery even beyond the cipher itself.
+
+Behind the plaintext model the **sealed blob stays opaque** — server-keyed, not re-forged in any pass. The `_abck` verdict logic stays server-side.
 
 ## Signals, Tells & Live Behavior
 
@@ -44,7 +50,7 @@ The `s###` catalog is public, and the field → API mapping was verified by pert
 - `s039` — `navigator.connection.effectiveType` (`["4g", 0, "null"]`)
 - `s041` — `navigator.userAgent`
 - `s045` — `navigator.platform` (`"Linux x86_64"`)
-- `s047` — `navigator.userAgentData.brands` (**`HeadlessChrome/159`/`151` preserved in the clear**)
+- `s047` — `navigator.userAgentData.brands` (**`HeadlessChrome/159`/`151` preserved in the clear**; `151.0.7922.34` confirmed verbatim in `scan-20261204-070136.json`)
 - `s061` — full Chrome version
 - `s067`/`s069` — WebGL vendor/renderer (**`SwiftShader` in the clear**)
 - `s071`/`s073` — **unmasked** WebGL vendor/renderer (also SwiftShader under headless)
@@ -54,35 +60,43 @@ The `s###` catalog is public, and the field → API mapping was verified by pert
 - `s177` / `s183` — WebGL params/limits
 - `s225` — color scheme
 
-`din` carries dimension, UA, and `adp` probe vectors. `mst` carries per-beat timing/entropy. `dvc` is a device-coherence token (`"ack7jcki7dikc7acf2ik,16,a+k+i+e+d+c+b+j+l+h+"`).
+`din` carries dimension, UA, and `adp` probe vectors. `mst` carries per-beat timing/entropy. `dvc` is a device-coherence token (`"ack7jcki7dikc7acf2ik,16,a+k+i+e+d+c+b+j+l+h+"`). A `wsl` field (`"3760000000,42…`) also rides in the plaintext model — a worker/socket latency vector the first pass missed.
 
-**Same-bots matrix:** the live readtap fingerprint showed **34 distinct reads, 903 calls, 21 call kinds, 37 listeners, 1 worker blob — Chrome vs Patchright identical on every single one.** The only client-side discriminator between them is `s157`'s last bit and timing. **Camoufox produced no plaintext model** (worker/evaluate world isolation) — `_abck` still set, so a forged telemetry stream would *pass* on that path, unobserved.
+**Call-count reality** (from `analysis-summary.json`): `Object.getOwnPropertyDescriptor: 561`, `Object.defineProperty: 182`, `Function.toString: 24`, **`webgl2.getParameter: 22`**, **`Object.create: 21`**, **`Object.getPrototypeOf: 20`**, **`2d.measureText: 11`**, **`storage.setItem: 10`**, **`storage.getItem: 10`**, **`permissions.query: 9`**, `webgl.getParameter: 4`, `canvas.getContext: 3`, `webgl.getExtension: 2`, **`speech.getVoices: 1`**. The sensor is **WebGL2-first**, does **text-metrics font fingerprinting** (`measureText`, distinct from the canvas pixel hash), writes/reads localStorage 10× each (storage-availability / quota / tamper canary), queries nine permission states, and probes the TTS voice list once — all cheap, all discriminating, none of it in the first pass's headline.
+
+`screen.availHeight`/`width`/`height` are each read **4×** — repeated reads suggest consistency/tamper checks (read, mutate-detect, re-read), not one-shot collection.
+
+**Same-bots matrix:** the live readtap fingerprint showed **34 distinct reads, 903 calls, 21 call kinds, 37 listeners, 1 worker blob — Chrome vs Patchright identical on every single one.** Read that carefully: it's the *observed* subset. The sensor's *latent* probe surface (WebGPU `requestAdapter`, `SpeechSynthesis.getVoices`, `enumerateDevices`, `requestMIDIAccess`, `getGamepads`, `RTCPeerConnection`) was not exercised on this page — a tool that patches only the 21 observed kinds would still be caught by the latent ones on a page that triggers them. The only client-side discriminator between Chrome and Patchright on the observed set is `s157`'s last bit and timing. **Camoufox produced no plaintext model** (worker/evaluate world isolation) — `_abck` still set, so a forged telemetry stream would *pass* on that path, unobserved.
 
 ## Quirks & Novelties
 
 - **Same-origin sensor** defeats CSP/third-party blockers. Its stack is readable — the reason it's RE-able, but also why it's locally debuggable.
-- **`SharedWorker` 61-extension sweep** — presence-only, no extension APIs, no permissions prompts. Same technique class as LinkedIn's "BrowserGate" (Apr 2026, 6,236 IDs) but vendor-scale (61 for Akamai). Notable IDs include 1Password/Bitwarden/LastPass, ad blockers, and **Claude** (`fcoeoabgfenejglbffodgkkbkcdhcgfn`).
-- **Worker-realm probes** (WebGL via `OffscreenCanvas`, `getHighEntropyValues`) escape main-thread patching — probe in the realm the tool isn't watching.
-- **Native-integrity battery**: 561 `Object.getOwnPropertyDescriptor`, 182 `Object.defineProperty`, 24 `Function#toString`, 7 `Object.getOwnPropertyNames` — same class as Forter/Arkose/DataDome.
+- **`SharedWorker` 61-extension sweep, latency-normalized against a control.** The `chrome-extension://aaaa…/icon.png` never-installed control baselines the miss distribution; the returned `avgLatency|mask0,mask1,mask2` is thresholded against it. That's a **timing side-channel with a control**, materially more robust to network jitter than a naive fetch-succeeds check. Presence-only, no extension APIs, no permissions prompts. Same technique class as LinkedIn's "BrowserGate" (Apr 2026, 6,236 IDs) but vendor-scale (61 for Akamai). Named hits in the live run: **1Password** (`aeblfdkhhhdcdjpifhhbdiojplfjncoa`), **LastPass** (`hdokiejnpimakedhajhdlcegeplioahd`), **Google Translate** (`aapbdbdomjkkjkaonfhkkikfgjllcleb`), ad-block `blocked.html` (`flliilndjeohchalpbbcdekjklbdgfkk`), plus dashboard/typography/CSS/i18n resource hits and **Claude** (`fcoeoabgfenejglbffodgkkbkcdhcgfn`).
+- **Worker-realm probes** (WebGL via `OffscreenCanvas`, `getHighEntropyValues` with `architecture`/`bitness`/`model`/`wow64`) escape main-thread patching — probe in the realm the tool isn't watching.
+- **Native-integrity battery**: 561 `Object.getOwnPropertyDescriptor`, 182 `Object.defineProperty`, 24 `Function#toString`, 7 `Object.getOwnPropertyNames`, plus **21 `Object.create` and 20 `Object.getPrototypeOf`** — prototype-chain tamper detection is as load-bearing as the descriptor counts. Same class as Forter/Arkose/DataDome.
 - **`autofill@document` + `change@CookieStore`** listeners — browser-specific "is this really a person filling a form" tells and async cookie-jar tamper detection.
 - **`pointermove`-coalescing + scroll-deadzone keys** — a *passive* `pointermove` handler records `getCoalescedEvents()` (the browser's real frame-aligned merge of high-frequency input) plus a scroll deadzone profile. Honest behavioral signal: passive, frame-aligned, coalesced, server-modelled.
-- **Stack note:** US Bank login also loads the TransUnion TruValidate snare (`/Proxy/iojs/general5/static_wdp.js`) via first-party proxy — two device sensors on one page.
+- **JS-in-JS interpreter around the seal** — `getYieldResultJsc` / `F.prototype.return` / `turn:` strings mark a bundled VM layer, so static recovery of the seal is harder than a plain cipher would be.
+- **Stack note:** US Bank login loads **three** sensors, not two. Akamai's own, the TransUnion TruValidate snare (`/Proxy/iojs/general5/static_wdp.js`) via first-party proxy, and a **third-party fingerprintjs-class library** (`sniffed-082207-414513.js`: `WEBGL_debug_renderer_info`, `OfflineAudioContext` audio FP, `excludes:{enumerateDevices, pixelRatio, doNotTrack, adBlock}`, `sortPluginsFor:[/palemoon/i]`). The merchant bundle also carries a `serviceWorker` + `window.browser` probe (`KP8`/`PF8`/`nv8`/`GZ8`) — a browser-family discriminator (Firefox exposes `window.browser`) plus SW-support check. (React/Redux `sniffed-082207-664928.js`, Zone.js `MutationObserver`, QSI pop-under `contentWindow`, and Google Ads `gEb` tokens are framework/third-party noise — excluded.)
 
 ## Strengths, Weaknesses & Builder Takeaway
 
 **Copy**
 - Same-origin (defeats blockers), **plaintext-first** (server can run cheap checks before decrypting), and **worker-realm probes** (escape main-thread patching).
-- Native-integrity battery (getOwnPropertyDescriptor / defineProperty counts) — cheap and discriminating.
+- Native-integrity battery (getOwnPropertyDescriptor / defineProperty / create / getPrototypeOf counts) — cheap and discriminating.
 - `autofill` + `CookieStore` listeners — real, under-used tells.
 - Passive, frame-aligned, coalesced behavioral streams — let the server do the modelling.
+- **Latency-normalized extension sweep with a control probe** — the right way to do a timing side-channel; robust to jitter.
+- **Cheap, high-yield probes**: `measureText` font metrics, `permissions.query`, `storage` canaries, `speech.getVoices`, repeated `screen.*` reads. All one-liners, all leak real profile.
 
 **Avoid**
 - Relying on the *seal* as the security gate — the sealed blob is not a MAC; it's confidentiality for the server, and doesn't stop a scripted client from asserting whatever it likes about the shape.
 - Client-side `isTrusted` checks alone — Akamai's `_webdriver` counting is server-evaluated, not client-enforced; a clean-credential clean-IP Patchright session is indistinguishable at every read key we saw.
+- **Patching only the observed probe set.** The 21 exercised kinds are a fraction of the ~40+ hooked APIs; WebGPU, speech, MIDI, gamepad, RTC, and audio-worklet-class probes sit latent until a page triggers them.
 
 **Missing:** an `isTrusted` gate on the extension sweep / SharedWorker reads, and a server-side PoW whose *result* is bound to `_abck` testably.
 
-**Failure modes observed:** headless tells ship in the clear (`HeadlessChrome/*` brands, SwiftShader renderer/vendor, `_webdriver` presence) — a server-side scorer that has to work on those values cannot trust the field shape it receives. Patchright defeated the extension sweep's discrimination on most fields (34/34 reads, 903/903 calls, 21/21 kinds, 37/37 listeners); only `s157` and font counters differed. Camoufox's world isolation meant no plaintext model at all — a blind spot.
+**Failure modes observed:** headless tells ship in the clear (`HeadlessChrome/*` brands, SwiftShader renderer/vendor, `_webdriver` presence) — a server-side scorer that has to work on those values cannot trust the field shape it receives. Patchright defeated the extension sweep's discrimination on the observed fields (34/34 reads, 903/903 calls, 21/21 kinds, 37/37 listeners); only `s157` and font counters differed. Camoufox's world isolation meant no plaintext model at all — a blind spot.
 
 ## Demo, Artifacts & Files
 
